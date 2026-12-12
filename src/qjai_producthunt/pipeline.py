@@ -217,6 +217,61 @@ class DailyPipeline:
         self.store.save(run_id, final_key, result.model_dump(mode="json"))
         return result
 
+    async def _research_product(
+        self, run_id: str, product: Product, evidence: list[dict], refs: set[str],
+    ) -> ResearchReport:
+        """Only checkpoint a same-product report with exact collected citations."""
+        product_id = product.external_id
+        old_key = f"research:api_fallback_v3:{product_id}"
+        checked_key = f"research:api_fallback_v3:verified_citations_v1:{product_id}"
+
+        def checked(raw) -> ResearchReport:
+            report = ResearchReport.model_validate(raw)
+            if report.product_id != product_id:
+                raise ValueError("Research report product ID mismatch")
+            if not set(report.source_urls).issubset(refs):
+                raise ValueError("Research report cites a URL absent from collected evidence")
+            return report
+
+        def save_checked(report: ResearchReport) -> ResearchReport:
+            # StepStore is insert-only; never let a bad legacy row occupy this key.
+            self.store.save(run_id, checked_key, report.model_dump(mode="json"))
+            return report
+
+        current = self.store.read(run_id, checked_key)
+        if current is not None:
+            return checked(current)
+        legacy = self.store.read(run_id, old_key)
+        if legacy is not None:
+            try:
+                report = checked(legacy)
+            except ValueError:
+                print("research: ignored unverified legacy checkpoint", file=sys.stderr, flush=True)
+            else:
+                return save_checked(report)
+
+        payload = {"product": product.model_dump(), "evidence": evidence}
+        repair = (
+            "\n\n上次报告的产品 ID 或引用未通过校验。请重新生成同一产品的报告："
+            "product_id 必须等于输入 product.external_id；source_urls 每项必须与本次输入 "
+            "evidence 中某个 url 完全一致。不得猜测、改写或补充 URL。证据不足就明确写未核实。"
+        )
+        for attempt in range(2):
+            report = await self.runtime.generate(
+                AgentTask("product-research", RESEARCH_PROMPT + (repair if attempt else ""), payload),
+                ResearchReport,
+            )
+            try:
+                valid = checked(report)
+            except ValueError as exc:
+                if attempt == 1:
+                    raise ValueError(f"{exc} after two attempts") from None
+                print("research: retrying citation or ID validation with the same evidence",
+                      file=sys.stderr, flush=True)
+            else:
+                return save_checked(valid)
+        raise AssertionError("Unreachable research retry state")
+
     async def _resolve_headline(self, run_id: str, article: ArticleDraft) -> str:
         """Reuse a valid original title, otherwise rewrite title only, not article body.
 
@@ -338,14 +393,7 @@ class DailyPipeline:
             allowed_urls.update(refs)
             api_only = not any(e.get("kind", "product_official") == "product_official"
                                for e in evidence)
-            report = await self._step(run_id, f"research:api_fallback_v3:{product.external_id}", ResearchReport,
-                lambda p=product, e=evidence: self.runtime.generate(AgentTask(
-                    "product-research", RESEARCH_PROMPT, {"product": p.model_dump(), "evidence": e}),
-                    ResearchReport))
-            if report.product_id != product.external_id:
-                raise ValueError("Research report product ID mismatch")
-            if not set(report.source_urls).issubset(refs):
-                raise ValueError("Research attempted to cite a URL absent from collected evidence")
+            report = await self._research_product(run_id, product, evidence, refs)
             if api_only:
                 api_only_count += 1
                 # No vendor-site evidence: enforce a visible disclosure in structured
